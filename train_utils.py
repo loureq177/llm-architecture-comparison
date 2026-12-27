@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -72,25 +73,12 @@ def run_loop(model, loss_fn, name, save_path, eval_fn, resume=False, step_hook=N
     if world > 1:
         torch.manual_seed(cfg.seed + 1 + rank)
 
-    if resume and os.path.exists(save_path):
-        ck = torch.load(save_path, map_location=cfg.device)
-        if ck["step"] >= ck["cfg"]["max_steps"] - 1:
-            print(f"[{name}] already trained ({save_path})")
-            model.load_state_dict(ck["state_dict"])
-            return model
-
     optimizer = make_optimizer(model)
-    start, elapsed = 0, 0.0
-    if resume and os.path.exists(latest_path):
-        ck = torch.load(latest_path, map_location=cfg.device)
-        model.load_state_dict(ck["state_dict"])
-        optimizer.load_state_dict(ck["optimizer"])
-        start, elapsed = ck["step"] + 1, ck.get("elapsed_s", 0.0)
-        for k, v in ck.get("plan", {}).items():
-            setattr(cfg, k, v)
-        print(f"[{name}] resumed from step {ck['step']}")
-        del ck
-    elif os.path.exists(log_path) and main:
+    state = _resume_state(model, optimizer, name, save_path, latest_path) if resume else _ResumeState()
+    if state.already_trained:
+        return model
+    start, elapsed = state.start_step, state.elapsed_s
+    if not state.resumed and os.path.exists(log_path) and main:
         os.remove(log_path)
     if main:
         tracking.start(key)
@@ -198,7 +186,67 @@ def run_loop(model, loss_fn, name, save_path, eval_fn, resume=False, step_hook=N
         raise
 
     if main:
+        save_latest(step)
         save_checkpoint(save_path, state_dict=model.state_dict(), cfg=vars(cfg), step=step, elapsed_s=elapsed)
         tracking.finish()
     print(f"[{name}] saved {save_path}")
     return model
+
+
+@dataclass(frozen=True)
+class _ResumeState:
+    already_trained: bool = False
+    start_step: int = 0
+    elapsed_s: float = 0.0
+    resumed: bool = False
+
+
+def _restore_plan(plan: dict, start: int):
+    if "joint_start" in plan:
+        cfg.joint_start = plan["joint_start"]
+    if "max_steps" in plan:
+        saved_max_steps = plan["max_steps"]
+        # Active deadline runs may have shrunk max_steps; otherwise never clobber a larger requested max_steps.
+        if cfg.deadline is not None and saved_max_steps > start:
+            cfg.max_steps = saved_max_steps
+        else:
+            cfg.max_steps = max(cfg.max_steps, saved_max_steps)
+
+
+def _resume_state(model, optimizer, name, save_path, latest_path) -> _ResumeState:
+    saved = torch.load(save_path, map_location="cpu") if os.path.exists(save_path) else None
+    if saved is not None and saved["step"] >= cfg.max_steps - 1:
+        print(f"[{name}] already trained ({save_path})")
+        model.load_state_dict(saved["state_dict"])
+        return _ResumeState(
+            already_trained=True,
+            start_step=saved["step"] + 1,
+            elapsed_s=saved.get("elapsed_s", 0.0),
+            resumed=True,
+        )
+
+    saved_step = None if saved is None else saved["step"]
+    if os.path.exists(latest_path):
+        # Free save_path before loading latest_path (which includes optimizer state) to bound peak RAM.
+        del saved
+        latest = torch.load(latest_path, map_location="cpu")
+        if saved_step is None or latest["step"] >= saved_step:
+            model.load_state_dict(latest["state_dict"])
+            optimizer.load_state_dict(latest["optimizer"])
+            start, elapsed = latest["step"] + 1, latest.get("elapsed_s", 0.0)
+            _restore_plan(latest.get("plan", {}), start)
+            print(f"[{name}] resumed from step {latest['step']}")
+            return _ResumeState(start_step=start, elapsed_s=elapsed, resumed=True)
+        del latest
+        saved = torch.load(save_path, map_location="cpu")
+
+    if saved is not None:
+        model.load_state_dict(saved["state_dict"])
+        start, elapsed = saved["step"] + 1, saved.get("elapsed_s", 0.0)
+        saved_cfg = saved.get("cfg", {})
+        if "joint_start" in saved_cfg:
+            cfg.joint_start = saved_cfg["joint_start"]
+        print(f"[{name}] resumed from step {saved['step']} ({save_path}, fresh optimizer)")
+        return _ResumeState(start_step=start, elapsed_s=elapsed, resumed=True)
+
+    return _ResumeState()
